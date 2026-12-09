@@ -1,0 +1,10 @@
+faster-whisper
+keyboard
+pystray
+pillow
+sounddevice
+numpy
+pyperclip
+soxr
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

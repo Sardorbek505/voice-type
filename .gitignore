@@ -1,0 +1,6 @@
+.venv/
+models/
+last/
+__pycache__/
+*.log
+config.json
