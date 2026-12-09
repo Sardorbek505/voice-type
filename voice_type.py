@@ -15,19 +15,27 @@ import winsound
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-os.environ.setdefault("HF_HOME", str(ROOT / "models"))
+FROZEN = getattr(sys, "frozen", False)
+ROOT = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent   # где лежит программа
+# Данные (настройки, лог, модели) — в профиле: в папку установки писать нельзя
+DATA = Path(os.environ.get("VT_DATA") or (Path(os.environ["LOCALAPPDATA"]) / "VoiceType" if FROZEN else ROOT))
+DATA.mkdir(parents=True, exist_ok=True)
+CUDA_DIR = DATA / "cuda"
+os.environ.setdefault("HF_HOME", str(DATA / "models"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+if FROZEN:   # av (декодер файлов, 65 МБ) нам не нужен: звук подаём массивом
+    import types
+    sys.modules.setdefault("av", types.ModuleType("av"))
 
 
 def _add_cuda_dlls() -> None:
-    """cuBLAS/cuDNN лежат в pip-пакетах nvidia — подключаем их папки."""
-    base = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
-    if not base.exists():
-        return
-    for bin_dir in base.glob("*/bin"):
-        os.add_dll_directory(str(bin_dir))
-        os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ["PATH"]
+    """cuBLAS/cuDNN: у установленной программы лежат в DATA/cuda, при разработке — в pip-пакетах nvidia."""
+    dirs = [CUDA_DIR] if CUDA_DIR.exists() else list((Path(sys.prefix) / "Lib" / "site-packages" / "nvidia").glob("*/bin"))
+    for d in dirs:
+        os.add_dll_directory(str(d))
+        os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
 
 
 _add_cuda_dlls()
@@ -38,14 +46,16 @@ import pyperclip  # noqa: E402
 import pystray  # noqa: E402
 import sounddevice as sd  # noqa: E402
 import soxr  # noqa: E402
+import first_run  # noqa: E402
 from faster_whisper import WhisperModel  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 
 DEFAULTS = {
     "hotkey": "right ctrl",     # держать и говорить
     "language": "auto",         # "auto" (русский/узбекский сам), "ru" или "uz"
-    "model_ru": "large-v3-turbo",  # быстрая и точная на русском (она же определяет язык)
-    "model_uz": "large-v3",        # на узбекском точнее; грузится при первой узбекской фразе
+    "model_ru": "auto",         # "auto": large-v3-turbo на видеокарте NVIDIA, small на процессоре
+    "model_uz": "auto",         # "auto": large-v3 на видеокарте (точнее на узбекском), small на процессоре
+    "use_gpu": None,            # None — спросить при первом запуске
     "mic_device": None,         # None = микрофон по умолчанию
     "sounds": True,
     "idle_unload_minutes": 3,   # столько минут молчания — модели выгружаются из видеопамяти (0 = не выгружать)
@@ -54,9 +64,7 @@ DEFAULTS = {
     "tail_ms": 350,             # запись продолжается чуть после отпускания клавиши — последнее слово не режется
     "save_last": False,         # хранить последние 10 записей в папке last/ (только для разбора ошибок)
     "log_text": False,          # писать в лог сам текст (по умолчанию только длину)
-    "vocabulary": ["Claude", "Claude Code", "Codex", "Jarvis", "Next.js", "Supabase", "Vercel", "GitHub",
-                   "Telegram", "WhatsApp", "Flutter", "Remotion", "Playwright", "Tailwind", "TypeScript",
-                   "Python", "Smart Store", "Zapis", "Brona", "Spotify"],   # слова, которые Whisper должен знать
+    "vocabulary": ["Claude", "Claude Code", "GitHub", "Telegram", "WhatsApp", "Python", "TypeScript"],  # свои слова, которые Whisper должен знать
     "trailing_space": False,    # добавлять пробел после вставки
 }
 PROMPTS = {
@@ -80,7 +88,7 @@ JUNK = {"продолжение следует", "спасибо за просм
         "субтитры подогнал «симон»", "thanks for watching", "thank you",
         "tomosha qilganingiz uchun rahmat"}
 
-_handler = RotatingFileHandler(ROOT / "voice_type.log", maxBytes=500_000, backupCount=1, encoding="utf-8")
+_handler = RotatingFileHandler(DATA / "voice_type.log", maxBytes=500_000, backupCount=1, encoding="utf-8")
 _handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
 logger = logging.getLogger("vt")
 logger.addHandler(_handler)
@@ -97,7 +105,7 @@ def shown(text: str) -> str:
 
 
 def load_config() -> dict:
-    path = ROOT / "config.json"
+    path = DATA / "config.json"
     cfg = dict(DEFAULTS)
     if path.exists():
         try:
@@ -114,7 +122,7 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    (ROOT / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    (DATA / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def single_instance() -> bool:
@@ -138,13 +146,28 @@ def make_icon(color: str) -> Image.Image:
     return img
 
 
-def load_model(name: str) -> WhisperModel:
+def gpu_wanted(cfg: dict) -> bool:
+    if not cfg["use_gpu"] or not first_run.has_nvidia():
+        return False
+    return first_run.cuda_ready(CUDA_DIR) or not FROZEN
+
+
+def resolve_model(cfg: dict, key: str) -> str:
+    if cfg[key] != "auto":
+        return cfg[key]
+    gpu = gpu_wanted(cfg)
+    return ("large-v3-turbo" if key == "model_ru" else "large-v3") if gpu else "small"
+
+
+def load_model(name: str, gpu: bool = True) -> WhisperModel:
     try:
+        if not gpu:
+            raise RuntimeError("видеокарта не выбрана")
         m = WhisperModel(name, device="cuda", compute_type="int8_float16")
         log(f"модель {name}: GPU")
     except Exception as e:  # нет CUDA или не хватило памяти — идём на процессор
-        log(f"GPU не вышло ({e}), процессор")
-        m = WhisperModel(name, device="cpu", compute_type="int8")
+        log(f"процессор ({e})")
+        m = WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=min(6, os.cpu_count() or 4))
     noise = (np.random.randn(SAMPLE_RATE * 2) * 0.05).astype(np.float32)
     for _ in range(2):   # прогрев вместе с VAD, иначе первая фраза тормозит
         list(m.transcribe(noise, language="ru", vad_filter=True)[0])
@@ -341,7 +364,7 @@ class App:
     def ensure_loaded(self) -> None:
         with self.load_lock:
             if self.model is None:
-                self.model = load_model(self.cfg["model_ru"])
+                self.model = load_model(resolve_model(self.cfg, "model_ru"), gpu_wanted(self.cfg))
 
     def unload_if_idle(self) -> None:
         """Раз в полминуты: если давно не говорили — отдаём видеопамять."""
@@ -361,15 +384,17 @@ class App:
                     self.busy.release()
 
     def model_for(self, lang: str) -> WhisperModel:
-        if lang != "uz" or self.cfg["model_uz"] == self.cfg["model_ru"]:
+        name = resolve_model(self.cfg, "model_uz")
+        if lang != "uz" or name == resolve_model(self.cfg, "model_ru"):
             return self.model
         if self.model_uz is None:
             self.set_state("#f5a524", "Загружаю узбекскую модель…")
             try:
-                self.model_uz = load_model(self.cfg["model_uz"])
+                self.ensure_files([name])
+                self.model_uz = load_model(name, gpu_wanted(self.cfg))
             except Exception as e:
                 log(f"узбекская модель не загрузилась ({e!r}), беру быструю")
-                self.cfg["model_uz"] = self.cfg["model_ru"]
+                self.cfg["model_uz"] = self.cfg["model_ru"] = resolve_model(self.cfg, "model_ru")
                 return self.model
         return self.model_uz
 
@@ -398,7 +423,7 @@ class App:
     def save_debug(self, raw: np.ndarray) -> None:
         if not self.cfg["save_last"] or len(raw) == 0:
             return
-        d = ROOT / "last"
+        d = DATA / "last"
         d.mkdir(exist_ok=True)
         with wave.open(str(d / f"{time.strftime('%H%M%S')}.wav"), "wb") as w:
             w.setnchannels(1)
@@ -424,7 +449,7 @@ class App:
             try:
                 lang = self.pick_language(audio, hint)
                 segments, _ = self.model_for(lang).transcribe(
-                    audio, language=lang, beam_size=3, temperature=0.0, vad_filter=True,
+                    audio, language=lang, beam_size=3 if gpu_wanted(self.cfg) else 1, temperature=0.0, vad_filter=True,
                     vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 700, "speech_pad_ms": 400},
                     condition_on_previous_text=False, initial_prompt=build_prompt(lang, self.cfg),
                     no_speech_threshold=0.6)
@@ -452,16 +477,25 @@ class App:
         if self.booted and not self.recording:
             self.set_state("#3ecf8e", self.ready_title())
 
-    def autostart_file(self) -> Path:
-        return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup/voice-type.vbs"
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+    def autostart_on(self) -> bool:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY) as k:
+                winreg.QueryValueEx(k, "VoiceType")
+            return True
+        except OSError:
+            return False
 
     def toggle_autostart(self) -> None:
-        f = self.autostart_file()
-        if f.exists():
-            f.unlink()
-        else:
-            f.write_text(f'CreateObject("WScript.Shell").Run """{ROOT / "start.vbs"}""", 0, False',
-                         encoding="ascii")
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if self.autostart_on():
+                winreg.DeleteValue(k, "VoiceType")
+            else:
+                cmd = f'"{sys.executable}"' if FROZEN else f'"{Path(sys.executable).with_name("pythonw.exe")}" "{ROOT / "voice_type.py"}"'
+                winreg.SetValueEx(k, "VoiceType", 0, winreg.REG_SZ, cmd)
 
     def build_menu(self) -> pystray.Menu:
         def lang_item(code: str) -> pystray.MenuItem:
@@ -471,13 +505,35 @@ class App:
             *[lang_item(c) for c in LANG_NAMES],
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Запускать вместе с Windows", lambda: self.toggle_autostart(),
-                             checked=lambda i: self.autostart_file().exists()),
+                             checked=lambda i: self.autostart_on()),
             pystray.MenuItem("Выход", lambda: self.icon.stop()),
         )
 
     # --- запуск ---
+    def ensure_files(self, models: list[str]) -> bool:
+        """Докачиваем недостающее (модели, CUDA) с окном прогресса. False — пользователь отменил."""
+        steps = []
+        if gpu_missing := (self.cfg["use_gpu"] and first_run.has_nvidia() and FROZEN
+                           and not first_run.cuda_ready(CUDA_DIR)):
+            steps.append(("видеокарта", lambda pr: first_run.download_cuda(CUDA_DIR, DATA / "dl", pr)))
+        for m in models:
+            if not first_run.model_ready(m):
+                steps.append((m, lambda pr, m=m: first_run.download_model(m, pr)))
+        if not steps:
+            return True
+        ok = first_run.run_window("Voice Type: первая настройка", steps, ROOT / "icon.ico")
+        if ok and gpu_missing:
+            _add_cuda_dlls()
+        return ok
+
     def boot(self) -> None:
         try:
+            if self.cfg["use_gpu"] is None:   # первый запуск
+                self.cfg["use_gpu"] = first_run.has_nvidia() and first_run.choose_gpu(ROOT / "icon.ico")
+                save_config(self.cfg)
+            if not self.ensure_files([resolve_model(self.cfg, "model_ru")]):
+                self.icon.stop()
+                return
             self.ensure_loaded()
         except Exception as e:
             log(f"не загрузилась модель: {e!r}")
@@ -511,6 +567,22 @@ class App:
         self.icon.run()
 
 
+def selftest(wav_path: str) -> None:
+    """Проверка собранной программы: распознать wav и записать результат в лог (--selftest файл.wav)."""
+    app = App()
+    app.cfg["language"] = "auto"
+    app.ensure_files([resolve_model(app.cfg, "model_ru")])
+    app.ensure_loaded()
+    with wave.open(wav_path) as w:
+        sr = w.getframerate()
+        a = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768
+    a = np.interp(np.arange(0, len(a), sr / SAMPLE_RATE), np.arange(len(a)), a).astype(np.float32)
+    seg, _ = app.model.transcribe(prepare_audio(a), language="ru", vad_filter=True)
+    log(f"SELFTEST: {' '.join(x.text.strip() for x in seg)}")
+
+
 if __name__ == "__main__":
-    if single_instance():
+    if "--selftest" in sys.argv:
+        selftest(sys.argv[sys.argv.index("--selftest") + 1])
+    elif single_instance():
         App().run()

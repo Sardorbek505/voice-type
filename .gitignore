@@ -4,3 +4,7 @@ last/
 __pycache__/
 *.log
 config.json
+design/raw*.png
+design/*.out
+design/*.err
+design/board.png
