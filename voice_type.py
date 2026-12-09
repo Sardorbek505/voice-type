@@ -52,7 +52,8 @@ DEFAULTS = {
     "max_seconds": 120,         # дольше не пишем, чтобы не забыть отпустить клавишу
     "insert_mode": "type",      # "type" — печатать символами (работает везде), "paste" — через буфер Ctrl+V
     "tail_ms": 350,             # запись продолжается чуть после отпускания клавиши — последнее слово не режется
-    "save_last": True,          # хранить последние 10 записей в папке last/ (для разбора ошибок)
+    "save_last": False,         # хранить последние 10 записей в папке last/ (только для разбора ошибок)
+    "log_text": False,          # писать в лог сам текст (по умолчанию только длину)
     "vocabulary": ["Claude", "Claude Code", "Codex", "Jarvis", "Next.js", "Supabase", "Vercel", "GitHub",
                    "Telegram", "WhatsApp", "Flutter", "Remotion", "Playwright", "Tailwind", "TypeScript",
                    "Python", "Smart Store", "Zapis", "Brona", "Spotify"],   # слова, которые Whisper должен знать
@@ -87,6 +88,14 @@ logger.setLevel(logging.INFO)
 log = logger.info
 
 
+LOG_TEXT = False
+
+
+def shown(text: str) -> str:
+    """В лог попадает только длина, пока не включён log_text: речь — личные данные."""
+    return repr(text) if LOG_TEXT else f"<{len(text)} симв.>"
+
+
 def load_config() -> dict:
     path = ROOT / "config.json"
     cfg = dict(DEFAULTS)
@@ -99,6 +108,8 @@ def load_config() -> dict:
         save_config(cfg)
     if cfg["language"] not in LANG_NAMES:
         cfg["language"] = "auto"
+    global LOG_TEXT
+    LOG_TEXT = bool(cfg["log_text"])
     return cfg
 
 
@@ -202,7 +213,7 @@ def good_segments(segments) -> str:
     parts = []
     for s in segments:
         if (s.no_speech_prob > 0.8 and s.avg_logprob < -1.0) or s.avg_logprob < -2.0:
-            log(f"отброшено (не уверен): {s.text.strip()!r} lp={s.avg_logprob:.2f} ns={s.no_speech_prob:.2f}")
+            log(f"отброшено (не уверен): {shown(s.text.strip())} lp={s.avg_logprob:.2f} ns={s.no_speech_prob:.2f}")
             continue
         parts.append(s.text.strip())
     return " ".join(p for p in parts if p).strip()
@@ -422,7 +433,7 @@ class App:
                 log(f"ошибка распознавания: {e!r}")
                 self.set_state("#d33", "Ошибка, см. voice_type.log")
                 return
-            log(f"{time.time() - t0:.2f}с [{lang}]: {text!r}")
+            log(f"{time.time() - t0:.2f}с [{lang}]: {shown(text)}")
             if text and text.lower().strip(" .!?,") not in JUNK:
                 self.last_lang = lang
                 try:
